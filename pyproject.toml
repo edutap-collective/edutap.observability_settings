@@ -23,7 +23,10 @@ name = "edutap.observability_settings"
 # 0.2.1: the tracker gets defects only -- no release-health sessions, no client reports
 # of discarded transactions. Less leaves every process, and nothing a consumer calls
 # changed shape, so a patch release within the bound consumers already raised.
-version = "0.2.1"
+# 0.2.2: sentry-sdk held below 3. Nothing changes in what leaves a process; the
+# release only stops a resolver from pairing these options with an SDK that rejects
+# them, so a patch within the bound.
+version = "0.2.2"
 description = "Error reporting, tracing and structured logging, wired the same way in every eduTAP service"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -74,7 +77,18 @@ dependencies = [
     "opentelemetry-api>=1.44",
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
-    "sentry-sdk>=2.67",
+    # Below 3 because `sentry_options` passes `send_default_pii` and
+    # `include_local_variables`, which sentry-sdk 3.0 removed in favour of
+    # `data_collection`, and `sentry_sdk.init` rejects an unknown option with
+    # `TypeError: Unknown option`. Without the bound a consumer's next lock refresh
+    # resolves 3.x and the service refuses to start whenever a DSN is set -- observed
+    # on 2026-12-07 with sentry-sdk 3.0.2.
+    #
+    # The bound goes with the port to `data_collection`, and the port is not a
+    # rename: 3.0 collects more by default than 2.x did, and its `LoggingIntegration`
+    # no longer turns ERROR records into events unless told to. Both change what
+    # leaves the process, so the port repeats the measurements.
+    "sentry-sdk>=2.67,<3",
     "structlog>=25",
 ]
 
