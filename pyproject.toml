@@ -23,12 +23,9 @@ name = "edutap.observability_settings"
 # 0.2.1: the tracker gets defects only -- no release-health sessions, no client reports
 # of discarded transactions. Less leaves every process, and nothing a consumer calls
 # changed shape, so a patch release within the bound consumers already raised.
-# 0.2.2: sentry-sdk held below 3. Nothing changes in what leaves a process; the
-# release only stops a resolver from pairing these options with an SDK that rejects
-# them, so a patch within the bound.
 # 0.3.0: sentry-sdk 3, and with it `data_collection` in place of the two options 3.0
 # removed. What leaves a process changes -- less than before: no query string and no
-# request headers any more, measured against 0.2.2 -- and a consumer that called
+# request headers any more, measured against 0.2.1 -- and a consumer that called
 # `ignore_logger` itself for events gets a silent no-op on 3.x. Both are reasons to
 # make every consumer raise its bound deliberately rather than on the next lock.
 version = "0.3.0"
