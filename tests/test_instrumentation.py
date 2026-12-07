@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.trace import SpanKind
 
 from edutap.observability_settings import ObservabilitySettings, instrumentation
 from edutap.observability_settings.instrumentation import (
@@ -193,8 +194,16 @@ def test_both_semantic_convention_generations_are_overwritten(captured_spans, mo
     )
     TestClient(app).get(f"/persons/{PERSON}/photos")
 
-    assert captured_spans.spans, "no span was exported; the test proves nothing"
-    attributes = dict(captured_spans.spans[0].attributes)
+    # The request span by its kind, not by its position. Once any earlier test has
+    # called `sentry_sdk.init`, Sentry's httpx integration stays patched in for the
+    # rest of the process and adds `sentry-trace` and `baggage` to every TestClient
+    # request; logfire then logs "Found propagated context" as a span of its own,
+    # and that span ends -- and is exported -- first. Measured on 2026-12-07 with
+    # sentry-sdk 2.77.0 and logfire 6.2.0: this test passed alone and failed after
+    # tests/test_install.py.
+    server_spans = [span for span in captured_spans.spans if span.kind == SpanKind.SERVER]
+    assert len(server_spans) == 1, "expected exactly one request span; the test proves nothing"
+    attributes = dict(server_spans[0].attributes)
     template = "/persons/{person_uid}/photos"
     for name in ("http.target", "http.url", "url.path", "url.full", "logfire.msg"):
         assert name in attributes, f"{name} was not written by the hook"
