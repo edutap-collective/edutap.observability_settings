@@ -38,9 +38,12 @@ placeholder like `1.0.0.dev0` which stays the same across a hundred deployments.
 ## Transport chatter is not a defect
 
 Kafka clients log at ERROR for every failed connection attempt while a broker is
-unreachable -- and they retry, and they recover. Sentry's `LoggingIntegration` turns
-each of those records into an event. `install_observability` therefore silences the
-loggers listed in `NOISY_LOGGERS` for the tracker.
+unreachable -- and they retry, and they recover. `sentry_options` sets up Sentry's
+`LoggingIntegration` to turn ERROR records into events, so each of those records
+would become one. `install_observability` therefore silences the loggers listed in
+`NOISY_LOGGERS` for the tracker, with `ignore_logger_for_events`: in sentry-sdk 3 the
+older `ignore_logger` covers only Sentry's structured logs and lets these events
+through.
 
 The trade-off is deliberate: a genuinely permanent broker outage produces no event in
 the tracker either. It produces log lines, it produces metrics, and the consumer's own
@@ -158,6 +161,28 @@ Measured on 2026-10-12 with sentry-sdk 2.69.2 and 2.71.0: with a rate of `0` and
 session tracking on, as up to 0.2.0, every process sent one envelope a minute even
 when it served nothing but its health check — `sessions` plus a `client_report` of
 the transactions it had started and discarded. `None` starts no transaction at all.
+
+### What an event carries (sentry-sdk 3)
+
+sentry-sdk 3 replaced `send_default_pii` and `include_local_variables` with
+`data_collection`, and its defaults collect every category that option leaves out:
+user identity, cookies, request headers and bodies, query parameters, frame
+variables. `sentry_options` names every category and switches each one off
+(`DATA_COLLECTION` in `install.py`). It also spells out the `LoggingIntegration`: an
+ERROR record becomes an event, as it did under 2.x by default; nothing becomes a
+breadcrumb or a Sentry structured log.
+
+Measured on 2026-12-07 with a FastAPI handler raising on a request that carried a
+marker in path, query, a header, a cookie, the JSON body and a local variable:
+
+| Options | sentry-sdk | What the event carried |
+|---|---|---|
+| 0.2.x | 2.77.0 | path, query string, request headers |
+| 0.2.x minus the two removed options | 3.0.2 | everything, mostly in frame variables |
+| 0.3.0 | 3.0.2 | path |
+
+The URL path is the one part no category covers. Bugsink documents sentry-sdk 3.x as
+supported ([Bugsink: Sentry Python SDK 3](https://www.bugsink.com/docs/sentry-python-sdk-3/)).
 
 ```{important}
 `send_to_logfire=False` is not a detail. The library defaults it to `True`, so leaving

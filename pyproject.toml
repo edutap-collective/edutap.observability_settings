@@ -23,7 +23,12 @@ name = "edutap.observability_settings"
 # 0.2.1: the tracker gets defects only -- no release-health sessions, no client reports
 # of discarded transactions. Less leaves every process, and nothing a consumer calls
 # changed shape, so a patch release within the bound consumers already raised.
-version = "0.2.1"
+# 0.3.0: sentry-sdk 3, and with it `data_collection` in place of the two options 3.0
+# removed. What leaves a process changes -- less than before: no query string and no
+# request headers any more, measured against 0.2.1 -- and a consumer that called
+# `ignore_logger` itself for events gets a silent no-op on 3.x. Both are reasons to
+# make every consumer raise its bound deliberately rather than on the next lock.
+version = "0.3.0"
 description = "Error reporting, tracing and structured logging, wired the same way in every eduTAP service"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -74,7 +79,14 @@ dependencies = [
     "opentelemetry-api>=1.44",
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
-    "sentry-sdk>=2.67",
+    # 3.x only. `data_collection` alone would span both majors -- 2.77 accepts it --
+    # but the logging half does not: in 2.x `LoggingIntegration(level=...)` is the
+    # breadcrumb level and there is no `breadcrumb_level`, `ignore_logger_for_events`
+    # does not exist, and `ignore_logger` means events. The same names with opposite
+    # meanings is not something to paper over with a version switch. The floor is the
+    # version the options were measured against, not a researched minimum; the
+    # ceiling is the next major, where an option may disappear the same way again.
+    "sentry-sdk>=3.0.2,<4",
     "structlog>=25",
 ]
 

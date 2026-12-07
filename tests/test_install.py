@@ -1,8 +1,10 @@
+import logging
+
 import pytest
 import sentry_sdk
 import sentry_sdk.transport
 import structlog
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -36,11 +38,24 @@ def test_nothing_that_carries_a_person_is_switched_on():
     # Each of these was chosen against a measurement in the data provider's
     # observability design record, and each contradicts the backend's own default.
     options = sentry_options(ObservabilitySettings())
-    assert options["send_default_pii"] is False
-    # With locals on, an Authorization header sits in the ASGI scope, which is a local
-    # in most frames of an ASGI stack, and the bearer token then appears dozens of
-    # times in an event whose rendered header reads [Filtered].
-    assert options["include_local_variables"] is False
+    # sentry-sdk 3 collects every category the option leaves out, so each one is
+    # named and switched off. With frame variables on, an Authorization header sits in
+    # the ASGI scope, which is a local in most frames of an ASGI stack, and the bearer
+    # token then appears dozens of times in an event whose rendered header reads
+    # [Filtered].
+    assert options["data_collection"] == {
+        "user_info": False,
+        "cookies": {"mode": "off"},
+        "http_headers": {"request": {"mode": "off"}},
+        "http_bodies": [],
+        "url_query_params": {"mode": "off"},
+        "graphql": {"document": False, "variables": False},
+        "gen_ai": {"inputs": False, "outputs": False},
+        "mcp": {"inputs": False, "outputs": False},
+        "database_query_data": False,
+        "queues": False,
+        "stack_frame_variables": False,
+    }
     # For a service whose request body *is* the identifying datum there is no partial
     # version of this.
     assert options["max_request_body_size"] == "never"
@@ -48,6 +63,28 @@ def test_nothing_that_carries_a_person_is_switched_on():
     # record into a breadcrumb carrying the formatted message verbatim, on a path
     # none of the other options constrains.
     assert options["max_breadcrumbs"] == 0
+
+
+def test_a_category_the_sdk_adds_later_does_not_go_unnoticed():
+    # An omitted category is collected. If a future sentry-sdk adds one, the mapping
+    # above silently stops covering everything -- so the set of categories is compared
+    # with the SDK's own resolution of an empty option. `_resolve` is private; reading
+    # it here is the price of a test that fails on the release that adds a category
+    # rather than on the incident that finds it. `frame_context_lines` is the one left
+    # at its default on purpose: source lines are code, not data.
+    from sentry_sdk.data_collection import _resolve
+
+    from edutap.observability_settings.install import DATA_COLLECTION
+
+    assert set(DATA_COLLECTION) == set(_resolve({})) - {"frame_context_lines"}
+
+
+def test_each_call_gets_its_own_mapping():
+    # The mapping goes into a third-party client. Handing out the module constant
+    # would let a mutation there change the options of the next client in the process.
+    first = sentry_options(ObservabilitySettings())
+    first["data_collection"]["user_info"] = True
+    assert sentry_options(ObservabilitySettings())["data_collection"]["user_info"] is False
 
 
 def test_the_environment_labels_every_event():
@@ -244,3 +281,108 @@ def test_a_defect_still_reaches_the_tracker(tracker):
 
     types = [item.type for envelope in tracker.envelopes for item in envelope.items]
     assert types == ["event"]
+
+
+@pytest.fixture
+def installed_tracker(monkeypatch):
+    """The package's own install path, with only the transport swapped for a reader.
+
+    ``tracker`` above starts a client from ``sentry_options``; this one goes through
+    ``install_observability``, so whatever it does after ``sentry_sdk.init`` -- the
+    noisy loggers -- is part of what is measured.
+    """
+    transport = _CapturingTransport()
+    real_init = sentry_sdk.init
+    monkeypatch.setattr(
+        "edutap.observability_settings.install.sentry_sdk.init",
+        lambda **kwargs: real_init(transport=transport, **kwargs),
+    )
+    install_observability(
+        ObservabilitySettings(
+            sentry_dsn=SecretStr("https://key@example.invalid/1"), telemetry_enabled=False
+        ),
+        service_name="probe",
+    )
+    yield transport
+    sentry_sdk.get_client().close()
+    sentry_sdk.init()
+
+
+def _marker(name: str) -> str:
+    """A marker that never appears literally in this file.
+
+    Events carry five source lines around each frame. A marker written out in the test
+    would be found in that context and prove nothing about the data.
+    """
+    return "MAR" + "KER_" + name
+
+
+def _items(transport):
+    return [item for envelope in transport.envelopes for item in envelope.items]
+
+
+def test_a_failing_request_leaves_nothing_but_its_path(installed_tracker):
+    """Measured on 2026-12-07 with sentry-sdk 3.0.2.
+
+    Without `data_collection` the same request put every marker into the event, most
+    of them into the frame variables of some twenty ASGI frames; the 0.2.x options on
+    sentry-sdk 2.77.0 still sent query string and headers. The path is the one
+    category Sentry does not offer to switch off, and it left under 2.x as well.
+    """
+    app = FastAPI()
+
+    @app.post("/persons/{person}/fail")
+    async def fail(person: str, request: Request):
+        body = await request.json()
+        who = _marker("LOCAL")  # noqa: F841
+        raise RuntimeError(f"failed with {len(body)} fields")
+
+    TestClient(app, raise_server_exceptions=False).post(
+        f"/persons/{_marker('PATH')}/fail?person={_marker('QUERY')}",
+        headers={"X-Person": _marker("HEADER"), "Cookie": "c=" + _marker("COOKIE")},
+        json={"p": _marker("BODY")},
+    )
+    sentry_sdk.flush()
+
+    items = _items(installed_tracker)
+    assert [item.type for item in items] == ["event"], "no event, so nothing was measured"
+    payload = items[0].payload.get_bytes().decode()
+    leaked = [
+        name
+        for name in ("QUERY", "HEADER", "COOKIE", "BODY", "LOCAL", "testclient")
+        if (_marker(name) if name.isupper() else name) in payload
+    ]
+    assert leaked == []
+    assert _marker("PATH") in payload, "the path is expected; without it the probe is broken"
+
+
+def test_an_error_that_is_only_logged_still_reaches_the_tracker(installed_tracker):
+    # sentry-sdk 3 stopped turning ERROR records into events by default. A failure a
+    # service only logs would otherwise disappear from the tracker with nothing red.
+    logger = logging.getLogger("probe.service")
+    logger.setLevel(logging.DEBUG)
+    logger.info(_marker("INFO"))
+    logger.warning(_marker("WARNING"))
+    logger.error(_marker("ERROR"))
+    sentry_sdk.flush()
+
+    items = _items(installed_tracker)
+    # One event and nothing else: no `log` items from Sentry's structured-log channel,
+    # and the INFO and WARNING records travel neither as events nor as breadcrumbs.
+    assert [item.type for item in items] == ["event"]
+    payload = items[0].payload.get_bytes().decode()
+    assert _marker("ERROR") in payload
+    assert _marker("INFO") not in payload
+    assert _marker("WARNING") not in payload
+
+
+def test_transport_chatter_stays_out_of_the_tracker_on_sentry_sdk_3(installed_tracker):
+    # `ignore_logger` still exists in sentry-sdk 3 and now covers only structured
+    # logs. Called with the old name, these records would come back as events.
+    for name in ("aiokafka", "aiokafka.conn", "kafka"):
+        noisy = logging.getLogger(name)
+        noisy.setLevel(logging.DEBUG)
+        noisy.error("Unable to connect to node with id 1")
+    sentry_sdk.flush()
+
+    assert _items(installed_tracker) == []
