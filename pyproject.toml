@@ -26,7 +26,12 @@ name = "edutap.observability_settings"
 # 0.2.2: sentry-sdk held below 3. Nothing changes in what leaves a process; the
 # release only stops a resolver from pairing these options with an SDK that rejects
 # them, so a patch within the bound.
-version = "0.2.2"
+# 0.3.0: sentry-sdk 3, and with it `data_collection` in place of the two options 3.0
+# removed. What leaves a process changes -- less than before: no query string and no
+# request headers any more, measured against 0.2.2 -- and a consumer that called
+# `ignore_logger` itself for events gets a silent no-op on 3.x. Both are reasons to
+# make every consumer raise its bound deliberately rather than on the next lock.
+version = "0.3.0"
 description = "Error reporting, tracing and structured logging, wired the same way in every eduTAP service"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -77,18 +82,14 @@ dependencies = [
     "opentelemetry-api>=1.44",
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
-    # Below 3 because `sentry_options` passes `send_default_pii` and
-    # `include_local_variables`, which sentry-sdk 3.0 removed in favour of
-    # `data_collection`, and `sentry_sdk.init` rejects an unknown option with
-    # `TypeError: Unknown option`. Without the bound a consumer's next lock refresh
-    # resolves 3.x and the service refuses to start whenever a DSN is set -- observed
-    # on 2026-12-07 with sentry-sdk 3.0.2.
-    #
-    # The bound goes with the port to `data_collection`, and the port is not a
-    # rename: 3.0 collects more by default than 2.x did, and its `LoggingIntegration`
-    # no longer turns ERROR records into events unless told to. Both change what
-    # leaves the process, so the port repeats the measurements.
-    "sentry-sdk>=2.67,<3",
+    # 3.x only. `data_collection` alone would span both majors -- 2.77 accepts it --
+    # but the logging half does not: in 2.x `LoggingIntegration(level=...)` is the
+    # breadcrumb level and there is no `breadcrumb_level`, `ignore_logger_for_events`
+    # does not exist, and `ignore_logger` means events. The same names with opposite
+    # meanings is not something to paper over with a version switch. The floor is the
+    # version the options were measured against, not a researched minimum; the
+    # ceiling is the next major, where an option may disappear the same way again.
+    "sentry-sdk>=3.0.2,<4",
     "structlog>=25",
 ]
 

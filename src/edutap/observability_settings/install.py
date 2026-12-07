@@ -12,6 +12,7 @@ is the same shape ``edutap.data_provider`` uses, from whose observability design
 record the Sentry options and their measurements are taken.
 """
 
+import copy
 import json
 import logging
 import os
@@ -22,14 +23,19 @@ import logfire
 import sentry_sdk
 import structlog
 from opentelemetry._logs import SeverityNumber, get_logger_provider
-from sentry_sdk.integrations.logging import ignore_logger
+from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger_for_events
 
 from .settings import OTLP_ENDPOINT_VARIABLE, ObservabilitySettings
 
 #: Loggers whose ERROR records are transport chatter, not defects.
 #:
-#: Sentry's ``LoggingIntegration`` is on by default and turns every ERROR record into
-#: an event. Kafka clients log at ERROR for every failed connection attempt while a
+#: ``sentry_options`` sets up Sentry's ``LoggingIntegration`` to turn every ERROR record
+#: into an event (sentry-sdk 2 did that by default, 3 no longer does). They are passed
+#: to ``ignore_logger_for_events``, not to ``ignore_logger``: in sentry-sdk 3 the old
+#: name covers only Sentry's structured logs, so it would still compile, still run, and
+#: let every one of these records through as an event again.
+#:
+#: Kafka clients log at ERROR for every failed connection attempt while a
 #: broker is unreachable -- and they retry, and they recover. Measured on the LMU
 #: instance on 2026-08-28: of 7260 events, 1197 were retry chatter from three
 #: services during a rolling update in which nothing was actually wrong.
@@ -48,6 +54,46 @@ NOISY_LOGGERS = (
     "kafka",
 )
 
+#: What Sentry may collect by itself: nothing it does not need to name a defect.
+#:
+#: sentry-sdk 3 replaced ``send_default_pii`` and ``include_local_variables`` with
+#: this one structured option, and its defaults go the other way: an omitted category
+#: is *collected*, user identity, cookies, request bodies and frame variables included
+#: (``sentry_sdk/data_collection.py``, ``_resolve``). Simply dropping the two removed
+#: options would therefore have widened what leaves every process. Measured on
+#: 2026-12-07 with sentry-sdk 3.0.2, a FastAPI handler raising on a request that
+#: carried a marker in each of path, query, a header, a cookie, the JSON body and a
+#: local variable: without this mapping the event held every marker, most of them in
+#: the frame variables of some twenty frames; with it, only the URL path. The same
+#: request against the 0.2.x options on sentry-sdk 2.77.0 sent path, query string and
+#: headers -- so this is stricter than what it replaces, not merely equal.
+#:
+#: Every category is named, including those no eduTAP service uses today (GraphQL,
+#: generative AI, MCP, database queries, queues): an integration that a dependency
+#: pulls in later is auto-enabled, and it would collect by the SDK's default.
+#:
+#: ``http_headers`` off, rather than the denylist that 2.x applied: a denylist matches
+#: key names, and the headers that identify a person here are not named like secrets
+#: -- ``REMOTE_USER`` from the authenticating proxy, ``X-Forwarded-For``. The cost is
+#: that an event no longer shows the user agent or content type of the request.
+#:
+#: ``frame_context_lines`` is left at its default: source lines are code, not data.
+#: The URL, path parameters included, still leaves -- no category covers it, and 2.x
+#: sent it too.
+DATA_COLLECTION: dict[str, Any] = {
+    "user_info": False,
+    "cookies": {"mode": "off"},
+    "http_headers": {"request": {"mode": "off"}},
+    "http_bodies": [],
+    "url_query_params": {"mode": "off"},
+    "graphql": {"document": False, "variables": False},
+    "gen_ai": {"inputs": False, "outputs": False},
+    "mcp": {"inputs": False, "outputs": False},
+    "database_query_data": False,
+    "queues": False,
+    "stack_frame_variables": False,
+}
+
 
 def sentry_options(
     settings: ObservabilitySettings, *, service_version: str | None = None
@@ -57,23 +103,39 @@ def sentry_options(
     Each contradicts the backend's own default, and each was chosen against a
     measurement recorded in the data provider's observability design record.
 
-    ``include_local_variables=False`` -- with local variables on, a raw
-    ``Authorization`` header sits in the ASGI scope, which is a local in most frames of
-    an ASGI stack, and the bearer token then appears dozens of times in an event whose
-    rendered ``authorization`` header says ``[Filtered]``. Sentry's scrubber matches
-    key names; it does not walk a list of byte tuples.
+    ``data_collection`` -- see :data:`DATA_COLLECTION` for each category. Frame
+    variables are the one that mattered most before and still does: with them on, a
+    raw ``Authorization`` header sits in the ASGI scope, which is a local in most frames
+    of an ASGI stack, and the bearer token then appears dozens of times in an event
+    whose rendered ``authorization`` header says ``[Filtered]``. Sentry's scrubber
+    matches key names; it does not walk a list of byte tuples.
 
     ``max_request_body_size="never"`` -- for a service whose request body *is* the
-    identifying datum there is no partial version of this.
+    identifying datum there is no partial version of this. ``http_bodies=[]`` already
+    keeps the body out; sentry-sdk 3.0.2 still reads this option as a second gate
+    behind it, and it costs nothing to keep both shut.
 
-    ``max_breadcrumbs=0`` -- Sentry's ``LoggingIntegration`` is on by default and turns
-    every WARNING/ERROR record into a breadcrumb carrying the record's formatted
-    message verbatim and unscrubbed, on a path none of the other options constrains.
+    ``max_breadcrumbs=0`` -- Sentry's ``LoggingIntegration`` turned every
+    WARNING/ERROR record into a breadcrumb carrying the record's formatted message
+    verbatim and unscrubbed, on a path none of the other options constrains.
     A hook dropping only ``type == "log"`` breadcrumbs was the narrower alternative and
     was rejected: it would need re-auditing against every breadcrumb-producing
     integration added in the future, whereas turning them off closes the surface once.
     The cost is real -- an event carries no timeline of what happened earlier -- and it
     is the same trade already made for local variables and the request body.
+
+    ``integrations=[LoggingIntegration(...)]`` -- the logging integration spelled out,
+    because sentry-sdk 3 changed both of the defaults this package relies on. It no
+    longer turns ERROR records into events (``event_level`` defaults to ``None``), so
+    a failure that a service only logs -- and :data:`NOISY_LOGGERS` exists because
+    some do -- would vanish from the tracker without anything going red. And it gained
+    a third channel, Sentry's structured logs (``level``), that carries every record's
+    formatted message: closed here with ``level=None``. Measured on 2026-12-07 with
+    sentry-sdk 3.0.2, that channel sent nothing even by default, so ``None`` pins
+    today's behaviour rather than changing it -- deliberately, because a default
+    that changes in a minor release would otherwise reopen a path this package
+    exists to keep shut. ``breadcrumb_level=None`` is the same decision as
+    ``max_breadcrumbs=0``, made at the source.
 
     ``release`` -- the one option added rather than overridden. Without it an error
     tracker cannot answer the question that follows every fix: *is this still
@@ -105,10 +167,15 @@ def sentry_options(
         "release": settings.release or service_version,
         "traces_sample_rate": None,
         "auto_session_tracking": False,
-        "send_default_pii": False,
-        "include_local_variables": False,
+        # A copy per call: the dict goes into a third-party client, and a module
+        # constant that something mutates there would change the next service's
+        # options without a trace.
+        "data_collection": copy.deepcopy(DATA_COLLECTION),
         "max_request_body_size": "never",
         "max_breadcrumbs": 0,
+        "integrations": [
+            LoggingIntegration(level=None, event_level=logging.ERROR, breadcrumb_level=None)
+        ],
     }
 
 
@@ -174,7 +241,7 @@ def install_observability(
         # logger whose ERROR records are retries rather than defects; see
         # NOISY_LOGGERS for the measurement and the trade-off.
         for name in NOISY_LOGGERS:
-            ignore_logger(name)
+            ignore_logger_for_events(name)
 
 
 #: structlog's level names, mapped to the OTel severity they stand for and the text
