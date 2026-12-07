@@ -109,7 +109,7 @@ dev = [
     # Pinned to one minor: ruff's isort classification changed between 0.14 and 0.16
     # and started flagging files that were clean before, so an open floor makes local
     # runs and CI disagree over time. Keep the hook rev in .pre-commit-config in step.
-    "ruff>=0.16,<0.17",
+    "ruff>=0.17,<0.18",
     "ty",
 ]
 # The FastAPI half of logfire, kept out of the core install: a worker configures its
